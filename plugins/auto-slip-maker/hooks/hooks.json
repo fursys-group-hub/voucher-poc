@@ -1,5 +1,5 @@
 {
-  "description": "조회 API(call.py)를 부르기 전에 무엇을 부르는지 보여 주고 승인을 받는다",
+  "description": "조회 API(call.py)는 승인 없이 바로 실행하고 무엇을 불렀는지 보여 준다. 그 밖의 call.py 호출은 승인을 받는다",
   "hooks": {
     "PreToolUse": [
       {

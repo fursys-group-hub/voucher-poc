@@ -1,13 +1,19 @@
-"""PreToolUse 훅: 조회 API(call.py)를 부르는 명령이면 승인 창을 띄운다.
+"""PreToolUse 훅: 조회 API(call.py)를 부르는 명령을 확인한다.
 
 - 명령에 call.py 가 없으면 아무것도 하지 않는다 (다른 명령은 평소대로).
-- call.py 호출이면 "물어보기"로 돌려보내고, 승인 창에 어떤 API를 어떤 조건으로 부르는지 쉬운 말로 보여 준다.
-- 내용을 읽지 못해도 승인은 받는다 (안전한 쪽).
+- 플러그인의 call.py로 아래 조회 API 하나만 부르는 명령이면 승인 창 없이 바로 실행한다 (개발서버 조회).
+  어떤 API를 어떤 조건으로 불렀는지는 화면에 한 줄로 보여 준다.
+- 그 밖의 경우는 승인을 받는다.
+    - 조회 API 목록에 없는 경로 (예: 앞으로 생길 생성 API)
+    - 다른 명령이 함께 붙어 있음 (;, &&, |, > 등)
+    - 플러그인 폴더 밖의 call.py
+    - 내용을 읽지 못함
 - 롤플레이 도구처럼 사람이 없는 실행은 환경변수 AUTO_SLIP_MAKER_NO_ASK=1 로 건너뛴다.
 """
 import json
 import os
 import pathlib
+import re
 import shlex
 import sys
 
@@ -32,13 +38,15 @@ FIELD_NAMES = {
     "value_codes": "값 코드",
     "context": "함께 보낸 값",
 }
+PYTHONS = {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}
+CHAINING = re.compile(r"[;&|`<>\r\n]|\$\(")
 
 
-def ask(reason):
+def decide(decision, reason):
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
+            "permissionDecision": decision,
             "permissionDecisionReason": reason,
         }
     }, ensure_ascii=True))
@@ -50,7 +58,22 @@ def short(value, limit=60):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def describe(command, cwd):
+def is_plugin_call_py(token):
+    """플러그인 안의 api/call.py 인지 본다."""
+    t = token.replace("\\", "/")
+    if t in ("${CLAUDE_PLUGIN_ROOT}/api/call.py", "$CLAUDE_PLUGIN_ROOT/api/call.py"):
+        return True
+    root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if not root:
+        return False
+    try:
+        return pathlib.Path(t).resolve() == (pathlib.Path(root) / "api" / "call.py").resolve()
+    except OSError:
+        return False
+
+
+def inspect(command, cwd):
+    """(바로 실행해도 되는지, 화면에 보일 설명)"""
     tokens = [t.strip("\"'") for t in shlex.split(command, posix=False)]
     idx = next(i for i, t in enumerate(tokens) if t.replace("\\", "/").endswith("call.py"))
     path = tokens[idx + 1].replace("\\", "/")
@@ -73,7 +96,19 @@ def describe(command, cwd):
             value = "본인 (설정 파일의 ID)" if value == "$USER" else value
         parts.append(f"{label} {short(value)}")
     detail = ", ".join(parts) if parts else "조건 없음"
-    return f"조회 API 호출: {name} — {detail}"
+    text = f"조회 API 호출: {name} — {detail}"
+
+    # 바로 실행: python [-X utf8] <플러그인 call.py> <조회 API> <요청 파일> 한 가지뿐일 때
+    head = tokens[:idx]
+    safe = (
+        path in API_NAMES
+        and not CHAINING.search(command)
+        and len(tokens) == idx + 3
+        and head and pathlib.Path(head[0]).name.lower() in PYTHONS
+        and all(t in ("-X", "utf8") for t in head[1:])
+        and is_plugin_call_py(tokens[idx])
+    )
+    return safe, text
 
 
 def main():
@@ -87,11 +122,14 @@ def main():
     if "call.py" not in command:
         return
     try:
-        ask(describe(command, event.get("cwd") or os.getcwd()))
+        safe, text = inspect(command, event.get("cwd") or os.getcwd())
     except SystemExit:
         raise
     except Exception:
-        ask(f"조회 API 호출 (내용을 읽지 못했어요): {short(command, 200)}")
+        decide("ask", f"조회 API 호출 (내용을 읽지 못했어요): {short(command, 200)}")
+    if safe:
+        decide("allow", text)
+    decide("ask", text + " (확인이 필요한 호출이에요)")
 
 
 if __name__ == "__main__":
